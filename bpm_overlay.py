@@ -14,6 +14,7 @@ Controls
 Requires: pip install numpy PyAudioWPatch
 """
 
+import ctypes
 import json
 import os
 import sys
@@ -41,7 +42,7 @@ DEFAULTS = {"min_bpm": 124.0, "max_bpm": 130.0, "pitch_pct": 6.0, "x": 60, "y": 
             "key_notation": "both"}  # both | camelot | musical | off
 FOLLOW_DEFAULT = "__follow_default__"  # menu value for "Follow Windows default"
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 WINDOW_SEC = 10.0      # seconds of audio analysed per estimate
 KEY_WINDOW_SEC = 15.0  # key needs a longer stretch of music than tempo
@@ -401,6 +402,51 @@ class LoopbackCapture:
 
 
 # --------------------------------------------------------------------------------------
+# Monitors (Tk only knows the primary one, so ask Windows)
+# --------------------------------------------------------------------------------------
+
+class _Rect(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_long) for n in ("left", "top", "right", "bottom")]
+
+
+class _Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", _Rect), ("rcWork", _Rect),
+                ("dwFlags", ctypes.c_ulong)]
+
+
+# Own instance, so these prototypes don't leak into the shared ctypes.windll.user32
+_user32 = ctypes.WinDLL("user32")
+_user32.MonitorFromPoint.argtypes = [_Point, ctypes.c_ulong]
+_user32.MonitorFromPoint.restype = ctypes.c_void_p
+_user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MonitorInfo)]
+_user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+_user32.GetAncestor.restype = ctypes.c_void_p
+_user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Rect)]
+_user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+
+
+def on_a_monitor(x, y):
+    """Is this point on any connected monitor?"""
+    return bool(_user32.MonitorFromPoint(_Point(int(x), int(y)), 0))
+
+
+def clamp_to_monitor(x, y, w, h, near=None):
+    """Move a w*h window at x,y fully inside the monitor nearest to `near`
+    (default: the window's own centre), avoiding the taskbar."""
+    nx, ny = near or (x + w // 2, y + h // 2)
+    mi = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+    if not _user32.GetMonitorInfoW(_user32.MonitorFromPoint(_Point(int(nx), int(ny)), 2),
+                                   ctypes.byref(mi)):
+        return x, y
+    r = mi.rcWork
+    return max(r.left, min(x, r.right - w)), max(r.top, min(y, r.bottom - h))
+
+
+# --------------------------------------------------------------------------------------
 # Overlay UI
 # --------------------------------------------------------------------------------------
 
@@ -423,6 +469,7 @@ class Overlay:
         self.last_good = None
         self.silent_since = None
         self._busy = 0             # >0 while a menu/dialog of ours is open
+        self._dragging = False
         self.key_chroma = None     # smoothed pitch-class profile of the current track
         self.key_hist = deque(maxlen=5)
         self.shown_key = None      # (tonic, mode)
@@ -474,6 +521,8 @@ class Overlay:
         self._build_menu()
         self._update_range_label()
 
+        self.root.update_idletasks()
+        self._ensure_visible()
         self._start_capture()
         self.root.after(300, self._tick)
         self.root.after(2000, self._keep_on_top)
@@ -558,7 +607,22 @@ class Overlay:
         save_settings(self.s)
         self._reconnect()
 
+    def _ensure_visible(self):
+        """Bring the overlay back if its spot is no longer on a connected monitor
+        (screen unplugged or rearranged). The saved position is left alone."""
+        hwnd = _user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
+        r = _Rect()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return
+        w, h = r.right - r.left, r.bottom - r.top
+        if on_a_monitor(r.left + w // 2, r.top + h // 2):
+            return
+        x, y = clamp_to_monitor(r.left, r.top, w, h)
+        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE: don't steal focus
+        _user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)
+
     def _drag_start(self, e):
+        self._dragging = True
         self._dx = e.x_root - self.root.winfo_x()
         self._dy = e.y_root - self.root.winfo_y()
 
@@ -566,6 +630,7 @@ class Overlay:
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
 
     def _drag_end(self, e):
+        self._dragging = False
         self.s["x"], self.s["y"] = self.root.winfo_x(), self.root.winfo_y()
         save_settings(self.s)
 
@@ -645,12 +710,13 @@ class Overlay:
         # Place it next to the overlay, kept on screen
         w.update_idletasks()
         ww, wh = w.winfo_reqwidth(), w.winfo_reqheight()
-        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
-        x = self.root.winfo_x() - ww - 10
-        if x < 0:
-            x = self.root.winfo_x() + self.root.winfo_width() + 10
-        y = self.root.winfo_y()
-        w.geometry(f"+{max(0, min(x, sw - ww))}+{max(0, min(y, sh - wh - 40))}")
+        ox, oy, ow = self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width()
+        near = (ox + ow // 2, oy + self.root.winfo_height() // 2)  # same monitor as the overlay
+        x = ox - ww - 10
+        if clamp_to_monitor(x, oy, ww, wh, near)[0] != x:
+            x = ox + ow + 10
+        x, y = clamp_to_monitor(x, oy, ww, wh, near)
+        w.geometry(f"+{x}+{y}")
 
         w.lift()
         w.focus_force()
@@ -746,6 +812,8 @@ class Overlay:
             try:
                 self.root.attributes("-topmost", True)
                 self.root.lift()
+                if not self._dragging:
+                    self._ensure_visible()
             except Exception:
                 pass
         self.root.after(2000, self._keep_on_top)
@@ -995,7 +1063,6 @@ if __name__ == "__main__":
     else:
         # Single instance: a second launch just exits
         try:
-            import ctypes
             _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "BPMOverlay_SingleInstance")
             if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
                 sys.exit(0)
